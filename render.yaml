@@ -20,6 +20,8 @@ services:
         value: 'true'
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
         value: '480'
+      - key: AUTH_LIMIT_PER_15_MINUTES
+        value: '120'
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
