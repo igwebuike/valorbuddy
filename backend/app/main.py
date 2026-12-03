@@ -2048,13 +2048,14 @@ def partner_register(payload: PartnerRegisterRequest, db: Session = Depends(get_
 @app.post("/auth/partner/login", response_model=LoginResponse)
 def partner_login(payload: LoginRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(func.lower(User.email) == str(payload.email).lower()).first()
-    if not user or not user.role.startswith("partner") or not verify_password(payload.password, user.password_hash):
+    if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid partner email or password")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Partner account is inactive")
     if password_needs_rehash(user.password_hash):
         user.password_hash = hash_password(payload.password)
-    db.add(AdminAuditLog(user_id=user.id, action="partner.login", details=user.email)); db.commit()
+    action = "partner.login" if user.role.startswith("partner") else "user.login_via_partner_portal"
+    db.add(AdminAuditLog(user_id=user.id, action=action, details=user.email)); db.commit()
     return LoginResponse(token=create_access_token(user), user=profile_out(user))
 
 
