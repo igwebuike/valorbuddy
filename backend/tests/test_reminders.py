@@ -98,11 +98,12 @@ class ReminderApiTests(unittest.TestCase):
 
     def test_reminder_crud_lifecycle(self):
         # 1. Create reminder
+        future_date = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%d")
         create_payload = {
             "title": "VA Medical Checkup",
-            "date": "2026-11-20",
+            "date": future_date,
             "time": "10:30",
-            "when_text": "2026-11-20 10:30",
+            "when_text": f"{future_date} 10:30",
             "note": "Bring ID and medication list",
             "timezone": "America/New_York"
         }
