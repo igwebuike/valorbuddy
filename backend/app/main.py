@@ -2355,6 +2355,136 @@ def update_profile(payload: ProfileUpdate, user: User = Depends(get_current_user
     return profile_out(user).model_dump()
 
 
+def _resolve_upload_path(file_url: str | None) -> Path | None:
+    """Resolve an /uploads/... URL to a safe file path inside UPLOAD_DIR."""
+    if not file_url or not isinstance(file_url, str) or not file_url.startswith("/uploads/"):
+        return None
+    rel_path = file_url.removeprefix("/uploads/").lstrip("/")
+    if not rel_path:
+        return None
+    upload_root = UPLOAD_DIR.resolve()
+    candidate = (upload_root / rel_path).resolve()
+    if upload_root not in candidate.parents:
+        return None
+    return candidate
+
+
+@app.delete("/api/account")
+def delete_account(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Permanently delete the authenticated user's account, personal data, and uploaded files."""
+    user_id = user.id
+
+    # Gather uploaded file paths before removing database records; unlink only after commit.
+    stored_files: set[Path] = set()
+    for (file_url,) in db.query(Document.file_url).filter(Document.user_id == user_id).all():
+        resolved = _resolve_upload_path(file_url)
+        if resolved:
+            stored_files.add(resolved)
+    for (image_url,) in db.query(Memory.image_url).filter(Memory.user_id == user_id).all():
+        resolved = _resolve_upload_path(image_url)
+        if resolved:
+            stored_files.add(resolved)
+
+    try:
+        mission_ids = [
+            row[0] for row in db.query(AgentMission.id).filter(AgentMission.user_id == user_id).all()
+        ]
+        if mission_ids:
+            db.query(AgentFailure).filter(AgentFailure.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentCheckpoint).filter(AgentCheckpoint.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentSource).filter(AgentSource.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentToolRun).filter(AgentToolRun.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentHandoff).filter(AgentHandoff.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentApproval).filter(AgentApproval.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentMissionEvent).filter(AgentMissionEvent.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentFeedback).filter(AgentFeedback.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+            db.query(AgentMissionStep).filter(AgentMissionStep.mission_id.in_(mission_ids)).delete(synchronize_session=False)
+
+        db.query(AgentApproval).filter(AgentApproval.user_id == user_id).delete(synchronize_session=False)
+        db.query(AgentMissionEvent).filter(AgentMissionEvent.user_id == user_id).delete(synchronize_session=False)
+        db.query(AgentFeedback).filter(AgentFeedback.user_id == user_id).delete(synchronize_session=False)
+        db.query(AgentMission).filter(AgentMission.user_id == user_id).delete(synchronize_session=False)
+
+        # CareerDocument references documents.id, so remove it before Document rows.
+        db.query(CareerDocument).filter(CareerDocument.user_id == user_id).delete(synchronize_session=False)
+        doc_ids = [row[0] for row in db.query(Document.id).filter(Document.user_id == user_id).all()]
+        if doc_ids:
+            db.query(CareerDocument).filter(CareerDocument.source_document_id.in_(doc_ids)).update(
+                {CareerDocument.source_document_id: None}, synchronize_session=False
+            )
+
+        conv_ids = [row[0] for row in db.query(Conversation.id).filter(Conversation.user_id == user_id).all()]
+        if conv_ids:
+            db.query(Message).filter(Message.conversation_id.in_(conv_ids)).delete(synchronize_session=False)
+        db.query(Message).filter(Message.user_id == user_id).delete(synchronize_session=False)
+        db.query(Conversation).filter(Conversation.user_id == user_id).delete(synchronize_session=False)
+
+        db.query(Document).filter(Document.user_id == user_id).delete(synchronize_session=False)
+        db.query(Memory).filter(Memory.user_id == user_id).delete(synchronize_session=False)
+        db.query(MemoryFact).filter(MemoryFact.user_id == user_id).delete(synchronize_session=False)
+        db.query(Reminder).filter(Reminder.user_id == user_id).delete(synchronize_session=False)
+        db.query(ActivitySearch).filter(ActivitySearch.user_id == user_id).delete(synchronize_session=False)
+        db.query(MusicFavorite).filter(MusicFavorite.user_id == user_id).delete(synchronize_session=False)
+        db.query(UserProfile).filter(UserProfile.user_id == user_id).delete(synchronize_session=False)
+        db.query(AdminAuditLog).filter(AdminAuditLog.user_id == user_id).delete(synchronize_session=False)
+
+        # Preserve shared partner organizations and listings when other members remain.
+        role_priority = {"owner": 0, "organization_admin": 1, "manager": 2, "viewer": 3}
+        user_memberships = db.query(PartnerMembership).filter(PartnerMembership.user_id == user_id).all()
+        user_listings = db.query(PartnerListing).filter(PartnerListing.created_by_user_id == user_id).all()
+        affected_org_ids = {m.organization_id for m in user_memberships} | {i.organization_id for i in user_listings}
+        replacement_by_org: dict[int, int] = {}
+        for org_id in affected_org_ids:
+            other_members = (
+                db.query(PartnerMembership)
+                .filter(PartnerMembership.organization_id == org_id, PartnerMembership.user_id != user_id)
+                .all()
+            )
+            if other_members:
+                other_members.sort(key=lambda m: (role_priority.get(m.organization_role, 99), m.id))
+                if not any(m.organization_role == "owner" for m in other_members):
+                    other_members[0].organization_role = "owner"
+                replacement_by_org[org_id] = other_members[0].user_id
+        for item in user_listings:
+            replacement_user_id = replacement_by_org.get(item.organization_id)
+            if replacement_user_id is not None:
+                item.created_by_user_id = replacement_user_id
+            else:
+                db.delete(item)
+        db.flush()
+
+        db.query(PartnerMembership).filter(PartnerMembership.user_id == user_id).delete(synchronize_session=False)
+        db.query(PlatformSetting).filter(PlatformSetting.updated_by == user_id).update(
+            {PlatformSetting.updated_by: None}, synchronize_session=False
+        )
+
+        db.query(AuthToken).filter(AuthToken.user_id == user_id).delete(synchronize_session=False)
+        db.query(User).filter(User.id == user_id).delete(synchronize_session=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Account deletion failed for user_id=%s", user_id)
+        raise HTTPException(status_code=500, detail="Account deletion failed. Please try again.")
+
+    for stored_file in stored_files:
+        if stored_file.is_file():
+            try:
+                stored_file.unlink()
+            except OSError as exc:
+                logger.warning("Account deleted, but file cleanup failed for %s: %s", stored_file, exc)
+
+    emit_security_event("account.deleted", request, user_id=user_id)
+    return {
+        "ok": True,
+        "deleted": True,
+        "message": "Account and associated personal data permanently deleted.",
+    }
+
+
 @app.get("/api/events/search")
 async def events_search(city: str = "", state: str = "", keyword: str = "veteran events", lat: float | None = None, lng: float | None = None, user: Optional[User] = Depends(get_optional_user), db: Session = Depends(get_db)):
     if user and user.profile:
