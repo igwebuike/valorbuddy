@@ -52,9 +52,16 @@ class AccountDeletionTests(unittest.TestCase):
         main_mod.app.dependency_overrides[main_mod.get_db] = override_get_db
         self.upload_patch = patch.object(main_mod, "UPLOAD_DIR", self.upload_dir)
         self.upload_patch.start()
+        self.secret_patch = patch.object(
+            main_mod,
+            "SECRET_KEY",
+            main_mod.SECRET_KEY or "test-secret-key-for-ci-account-deletion",
+        )
+        self.secret_patch.start()
         self.client = TestClient(main_mod.app)
 
     def tearDown(self):
+        self.secret_patch.stop()
         self.upload_patch.stop()
         if self.orig_get_db is not None:
             self.main.app.dependency_overrides[self.main.get_db] = self.orig_get_db
